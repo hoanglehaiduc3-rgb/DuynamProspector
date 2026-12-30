@@ -5457,10 +5457,15 @@ function Fn.withdrawPickaxeFromYourCrate()
     end
 
     local knit = GetKnit()
-    if not KnitServices.PlayerService and knit then
+    if knit then
         pcall(function()
-            KnitServices.PlayerService = knit.GetService("PlayerService")
+            knit.OnStart():await()
         end)
+        if not KnitServices.PlayerService then
+            pcall(function()
+                KnitServices.PlayerService = knit.GetService("PlayerService")
+            end)
+        end
     end
     local ps = KnitServices.PlayerService
     if not ps or type(ps.GetCrateItems) ~= "function" or type(ps.SetLoadout) ~= "function" then
@@ -5470,7 +5475,7 @@ function Fn.withdrawPickaxeFromYourCrate()
     local savedGlidePos = State.routeGlidePos
     State.shredPauseGlide = true
 
-    -- Move near YourCrate (or Start_Position) so server proximity checks pass cleanly.
+    -- Stand near YourCrate (or Start_Position) before requesting crate contents / loadout.
     local crate = Fn.findYourCrateModel()
     local cratePos = crate and GetInstancePosition(crate) or Workspace:GetAttribute("Start_Position")
     if typeof(cratePos) == "Vector3" then
@@ -5484,18 +5489,10 @@ function Fn.withdrawPickaxeFromYourCrate()
             TeleportTo(CFrame.new(standPos, cratePos))
         end
         RequestStreamAround(cratePos)
-        task.wait(0.25)
-        crate = Fn.findYourCrateModel() or crate
-        if crate then
-            local pp = crate:FindFirstChildWhichIsA("ProximityPrompt", true)
-            if pp then
-                TriggerProximityPrompt(pp)
-                task.wait(0.2)
-            end
-        end
+        task.wait(0.2)
     end
 
-    State.lastStatus = "Opening Your Crate for Void/Phoenix pickaxe..."
+    State.lastStatus = "Checking Your Crate for Void/Phoenix pickaxe..."
     local okGet, items = RunWithTimeout(function()
         local s, r = ps:GetCrateItems():await()
         return s and r or nil
@@ -5521,30 +5518,40 @@ function Fn.withdrawPickaxeFromYourCrate()
     end
 
     local withdrew = false
-    local reason = "not found in Your Crate"
+    local reason = okGet and "not found in Your Crate" or "GetCrateItems timeout"
     if chosenKey then
-        State.lastStatus = "Withdrawing " .. tostring(chosenKey) .. " from Your Crate..."
+        State.lastStatus = "Taking " .. tostring(chosenKey) .. " from Your Crate..."
         local loadout = { [chosenKey] = 1 }
-        local okSet, setRes = RunWithTimeout(function()
-            local s, r = ps:SetLoadout(loadout):await()
-            return s and r
-        end, 5)
-        if okSet and setRes ~= false then
-            local deadline = os.clock() + 3
-            while os.clock() < deadline do
-                local got = Fn.hasVoidOrPhoenixPickaxe()
-                if got then
-                    withdrew = true
-                    reason = got.Name
+        for attempt = 1, 2 do
+            if attempt == 2 then
+                crate = Fn.findYourCrateModel() or crate
+                if crate then
+                    local pp = crate:FindFirstChildWhichIsA("ProximityPrompt", true)
+                    if pp then
+                        TriggerProximityPrompt(pp)
+                        task.wait(0.25)
+                    end
+                end
+            end
+            local okSet, setRes = RunWithTimeout(function()
+                local s, r = ps:SetLoadout(loadout):await()
+                return s and r
+            end, 5)
+            if okSet and setRes ~= false then
+                local deadline = os.clock() + 3
+                while os.clock() < deadline do
+                    local got = Fn.hasVoidOrPhoenixPickaxe()
+                    if got then
+                        withdrew = true
+                        reason = got.Name
+                        break
+                    end
+                    task.wait(0.1)
+                end
+                if withdrew then
                     break
                 end
-                task.wait(0.1)
             end
-            if not withdrew then
-                withdrew = true
-                reason = tostring(chosenKey)
-            end
-        else
             reason = "SetLoadout failed"
         end
     end
@@ -5568,68 +5575,6 @@ function Fn.withdrawPickaxeFromYourCrate()
     SetCharacterNoClip(false)
     SetPlatformStand(false)
     return withdrew, reason
-end
-
-function Fn.isVoidOrPhoenixPickaxeItem(item)
-    if not item or not item.Parent then
-        return false
-    end
-    if CollectionService:HasTag(item, "ShopItem") then
-        return false
-    end
-    if item:GetAttribute("Corpse") ~= nil or item:GetAttribute("IsCorpse") == true or item:FindFirstChildOfClass("Humanoid") then
-        return false
-    end
-    if tostring(item:GetFullName()):find("CutScene", 1, true) then
-        return false
-    end
-    local blob = string.lower(
-        tostring(item.Name or "")
-            .. " "
-            .. tostring(item:GetAttribute("DisplayName") or "")
-            .. " "
-            .. tostring(item:GetAttribute("ItemDatabaseId") or "")
-            .. " "
-            .. tostring(item:GetAttribute("Category") or "")
-            .. " "
-            .. tostring(item:GetAttribute("Class") or "")
-    )
-    if not blob:find("pickaxe", 1, true) then
-        return false
-    end
-    return Fn.getPickaxeTierRank(item) >= 80
-end
-
-function Fn.findDroppedTargetPickaxe(nearPos, maxDist)
-    local itemsFolder = Workspace:FindFirstChild("Items")
-    if not itemsFolder then
-        return nil
-    end
-    local rootPart = GetRootPart()
-    local origin = nearPos or (rootPart and rootPart.Position)
-    if not origin then
-        return nil
-    end
-    local limit = tonumber(maxDist) or math.huge
-    local best, bestRank, bestDist = nil, -1, math.huge
-    for _, item in ipairs(itemsFolder:GetChildren()) do
-        local skipUntil = State.skippedChests and State.skippedChests[item]
-        if (not skipUntil or tick() >= skipUntil) and Fn.isVoidOrPhoenixPickaxeItem(item) then
-            local pos = GetInstancePosition(item)
-            if pos then
-                local dist = (pos - origin).Magnitude
-                if dist <= limit then
-                    local rank = Fn.getPickaxeTierRank(item)
-                    if rank > bestRank or (rank == bestRank and dist < bestDist) then
-                        best = item
-                        bestRank = rank
-                        bestDist = dist
-                    end
-                end
-            end
-        end
-    end
-    return best
 end
 
 function Fn.aimCameraAtWorld(worldPos)
@@ -5673,517 +5618,6 @@ function Fn.restoreCameraAim(saved)
             cam.CFrame = saved.cf
         end
     end)
-end
-
-function Fn.interactWithItem(item)
-    if not item or not item.Parent then
-        return
-    end
-    pcall(function()
-        local knit = GetKnit()
-        local drag = knit and knit.GetController("DragController")
-        if drag then
-            drag.Target = item
-            if drag.TargetChanged then
-                drag.TargetChanged:Fire(item)
-            end
-            if drag.PerformConsoleInteract then
-                drag:PerformConsoleInteract()
-            end
-        end
-    end)
-    if KnitServices.InteractionService and type(KnitServices.InteractionService.Interact) == "function" then
-        pcall(function()
-            KnitServices.InteractionService:Interact(item)
-            for _, d in ipairs(item:GetDescendants()) do
-                if CollectionService:HasTag(d, "Interactive") then
-                    KnitServices.InteractionService:Interact(d)
-                end
-            end
-        end)
-    end
-    for _, d in ipairs(item:GetDescendants()) do
-        if d:IsA("ProximityPrompt") and d.Enabled then
-            TriggerProximityPrompt(d)
-        end
-    end
-    if KnitServices.ToolService and KnitServices.ToolService.Update then
-        pcall(function()
-            KnitServices.ToolService.Update:Fire({ "Pickup", item })
-        end)
-    end
-end
-
-function Fn.pickupTargetPickaxe(item)
-    if not item or not item.Parent then
-        return false
-    end
-    local itemsFolder = Workspace:FindFirstChild("Items")
-    local function itemGone()
-        return not item.Parent or (itemsFolder ~= nil and not item:IsDescendantOf(itemsFolder))
-    end
-    local savedGlidePos = State.routeGlidePos
-    State.shredPauseGlide = true
-    local camBackup = nil
-    local picked = false
-    for attempt = 1, 4 do
-        if not IsSessionActive() or State.activeMode ~= "Prospector" then
-            break
-        end
-        if itemGone() or Fn.hasVoidOrPhoenixPickaxe() then
-            picked = true
-            break
-        end
-        local pos = GetInstancePosition(item)
-        if not pos then
-            break
-        end
-        local standPos = pos + Vector3.new(0, 2.5, 0)
-        State.goldHoldPos = standPos
-        State.goldHoldLookAt = pos
-        State.lastStatus = "Picking up " .. tostring(item.Name) .. "..."
-        local rootPart = GetRootPart()
-        if rootPart then
-            SetCharacterNoClip(true)
-            SetPlatformStand(true)
-            rootPart.Anchored = false
-            rootPart.AssemblyLinearVelocity = Vector3.zero
-            rootPart.AssemblyAngularVelocity = Vector3.zero
-            rootPart.CFrame = CFrame.new(standPos, pos)
-        end
-        camBackup = Fn.aimCameraAtWorld(pos) or camBackup
-        task.wait(0.08)
-        Fn.interactWithItem(item)
-        pcall(function()
-            VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.F, false, game)
-            task.wait(0.12)
-            VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.F, false, game)
-        end)
-        local t0 = os.clock()
-        while os.clock() - t0 < 0.35 do
-            if itemGone() or Fn.hasVoidOrPhoenixPickaxe() then
-                picked = true
-                break
-            end
-            task.wait(0.05)
-        end
-        if picked then
-            break
-        end
-    end
-    Fn.restoreCameraAim(camBackup)
-    State.goldHoldPos = nil
-    State.goldHoldLookAt = nil
-    if savedGlidePos then
-        State.routeGlidePos = savedGlidePos
-    end
-    State.shredPauseGlide = false
-    if not picked and not itemGone() then
-        State.skippedChests[item] = tick() + 20
-        return false
-    end
-    LogEvent("PROSPECTOR", "Picked up target pickaxe: " .. tostring(item.Name))
-    return true
-end
-
-function Fn.isChestInWaveOrJunk(inst)
-    local cur = inst
-    while cur and cur ~= Workspace do
-        local name = tostring(cur.Name or "")
-        local low = string.lower(name)
-        if name == "Wave"
-            or name:match("^Wave%d+$")
-            or low:find("cheststep", 1, true)
-            or low:find("cutscene", 1, true)
-            or low:find("supply", 1, true)
-        then
-            return true
-        end
-        cur = cur.Parent
-    end
-    return CollectionService:HasTag(inst, "SupplyCrate") or CollectionService:HasTag(inst, "ShopItem")
-end
-
-function Fn.isChestLocked(chest)
-    if not chest or not chest.Parent then
-        return true
-    end
-    local skipUntil = State.skippedChests and State.skippedChests[chest]
-    if skipUntil and tick() < skipUntil then
-        return true
-    end
-    local function attrLocked(obj)
-        if not obj then
-            return false
-        end
-        if obj:GetAttribute("Locked") == true
-            or obj:GetAttribute("Unlocked") == false
-            or obj:GetAttribute("CanOpen") == false
-            or obj:GetAttribute("CanInteract") == false
-            or obj:GetAttribute("RequiresKey") == true
-            or obj:GetAttribute("KeyRequired") == true
-            or obj:GetAttribute("NeedsKey") == true
-            or obj:GetAttribute("Padlocked") == true
-            or obj:GetAttribute("BossLocked") == true
-        then
-            return true
-        end
-        return false
-    end
-    if attrLocked(chest) then
-        return true
-    end
-    local anc = chest.Parent
-    for _ = 1, 4 do
-        if not anc or anc == Workspace then
-            break
-        end
-        if anc.Name == "ChestNode" and attrLocked(anc) then
-            return true
-        end
-        anc = anc.Parent
-    end
-    for _, d in ipairs(chest:GetDescendants()) do
-        if attrLocked(d) then
-            return true
-        end
-        if d:IsA("ProximityPrompt") then
-            local a = string.lower(tostring(d.ActionText or ""))
-            local o = string.lower(tostring(d.ObjectText or ""))
-            if a:find("lock", 1, true) or o:find("lock", 1, true) or a:find("key", 1, true) or o:find("key", 1, true) then
-                return true
-            end
-        end
-    end
-    return false
-end
-
-function Fn.getChestPrompts(chest)
-    local out = {}
-    if not chest then
-        return out
-    end
-    for _, d in ipairs(chest:GetDescendants()) do
-        if d:IsA("ProximityPrompt") and d.Enabled then
-            out[#out + 1] = d
-        end
-    end
-    return out
-end
-
-function Fn.getChestTierScore(chest)
-    local n = string.lower(tostring(chest and chest.Name or ""))
-    if n:find("phoenix", 1, true) then return 110 end
-    if n:find("void", 1, true) then return 100 end
-    if n:find("diamond", 1, true) then return 90 end
-    if n:find("gold", 1, true) then return 80 end
-    if n:find("steel", 1, true) then return 70 end
-    if n:find("core", 1, true) then return 65 end
-    if n:find("rusty", 1, true) then return 50 end
-    if n:find("common", 1, true) or n:find("wood", 1, true) then return 40 end
-    return 30
-end
-
-function Fn.findSeekChest()
-    local rootPart = GetRootPart()
-    if not rootPart then
-        return nil
-    end
-    local myPos = rootPart.Position
-    local best, bestScore = nil, -math.huge
-    local seen = {}
-    local function consider(model)
-        if not model or not model.Parent or seen[model] then
-            return
-        end
-        if model:IsA("BasePart") and model.Parent and model.Parent:IsA("Model") then
-            model = model.Parent
-        end
-        if not model:IsA("Model") or seen[model] then
-            return
-        end
-        seen[model] = true
-        if Fn.isChestInWaveOrJunk(model) or Fn.isChestLocked(model) then
-            return
-        end
-        if #Fn.getChestPrompts(model) == 0 then
-            return
-        end
-        local pos = GetInstancePosition(model)
-        if not pos then
-            return
-        end
-        local dist = Vector3.new(pos.X - myPos.X, 0, pos.Z - myPos.Z).Magnitude
-        if dist > 15000 then
-            return
-        end
-        local tier = Fn.getChestTierScore(model)
-        local nearBonus = dist <= 1800 and 10000000 or 0
-        local score = nearBonus + tier * 100000 - dist
-        if score > bestScore then
-            bestScore = score
-            best = model
-        end
-    end
-    local function scan(container, depth)
-        if not container or depth > 16 then
-            return
-        end
-        for _, child in ipairs(container:GetChildren()) do
-            local name = tostring(child.Name or "")
-            if name == "Wave" or name:match("^Wave%d+$") then
-                -- skip boss wave loot
-            elseif name == "ChestNodes" then
-                if not Fn.isChestInWaveOrJunk(child) then
-                    for _, node in ipairs(child:GetChildren()) do
-                        if node.Name == "ChestNode" then
-                            for _, ch in ipairs(node:GetChildren()) do
-                                consider(ch)
-                            end
-                        else
-                            consider(node)
-                        end
-                    end
-                end
-            elseif name == "ChestNode" then
-                if not Fn.isChestInWaveOrJunk(child) then
-                    for _, ch in ipairs(child:GetChildren()) do
-                        consider(ch)
-                    end
-                end
-            elseif depth < 16 and (child:IsA("Folder") or child:IsA("Model")) then
-                scan(child, depth + 1)
-            end
-        end
-    end
-    pcall(scan, Workspace, 0)
-    return best
-end
-
-function Fn.snapshotLockedToasts()
-    local set = {}
-    local pg = LocalPlayer and LocalPlayer:FindFirstChildOfClass("PlayerGui")
-    if not pg then
-        return set
-    end
-    for _, gui in ipairs(pg:GetDescendants()) do
-        if gui:IsA("TextLabel") or gui:IsA("TextButton") or gui:IsA("TextBox") then
-            local t = string.lower(gui.Text or "")
-            if t:find("chest is locked", 1, true)
-                or t:find("this chest is locked", 1, true)
-                or (t:find("locked", 1, true) and t:find("chest", 1, true))
-            then
-                set[gui] = true
-            end
-        end
-    end
-    return set
-end
-
-function Fn.playerGuiSaysChestLocked(ignoreSet)
-    local pg = LocalPlayer and LocalPlayer:FindFirstChildOfClass("PlayerGui")
-    if not pg then
-        return false
-    end
-    for _, gui in ipairs(pg:GetDescendants()) do
-        if (gui:IsA("TextLabel") or gui:IsA("TextButton") or gui:IsA("TextBox"))
-            and gui.Name ~= "Template"
-            and not (ignoreSet and ignoreSet[gui])
-        then
-            local t = string.lower(gui.Text or "")
-            if t:find("chest is locked", 1, true)
-                or t:find("this chest is locked", 1, true)
-                or (t:find("locked", 1, true) and t:find("chest", 1, true))
-            then
-                if gui.Visible ~= false and (gui.TextTransparency or 0) < 0.9 then
-                    local parent = gui.Parent
-                    if not parent or parent.Visible ~= false then
-                        return true
-                    end
-                end
-            end
-        end
-    end
-    return false
-end
-
-function Fn.openSeekChest(chest)
-    if not chest or not chest.Parent then
-        return false
-    end
-    local prompts = Fn.getChestPrompts(chest)
-    local prompt = prompts[1]
-    if not prompt then
-        return false
-    end
-    local chestPos = GetInstancePosition(prompt.Parent) or GetInstancePosition(chest)
-    if not chestPos then
-        return false
-    end
-    local maxDist = tonumber(prompt.MaxActivationDistance) or 10
-    if maxDist <= 0 then
-        maxDist = 10
-    end
-    local drop = math.clamp(math.min(9, maxDist * 0.75), 1.5, maxDist * 0.8)
-    local standPos = Vector3.new(chestPos.X, chestPos.Y - drop, chestPos.Z)
-    local savedGlidePos = State.routeGlidePos
-    State.shredPauseGlide = true
-    State.goldHoldPos = standPos
-    State.goldHoldLookAt = chestPos
-    State.lastStatus = "Opening " .. tostring(chest.Name) .. " (Seek Pickaxe)..."
-
-    local rootPart = GetRootPart()
-    if rootPart then
-        SetCharacterNoClip(true)
-        SetPlatformStand(true)
-        rootPart.Anchored = false
-        rootPart.AssemblyLinearVelocity = Vector3.zero
-        rootPart.AssemblyAngularVelocity = Vector3.zero
-        rootPart.CFrame = CFrame.new(standPos, chestPos)
-    end
-    task.wait(0.06)
-
-    local opened = false
-    local lockedHit = false
-    local ignoreToasts = Fn.snapshotLockedToasts()
-    local hadPreexistingToast = next(ignoreToasts) ~= nil
-    local camBackup = nil
-
-    for _ = 1, 3 do
-        if not IsSessionActive() or State.activeMode ~= "Prospector" or not chest.Parent then
-            break
-        end
-        prompts = Fn.getChestPrompts(chest)
-        if #prompts == 0 then
-            opened = true
-            break
-        end
-        prompt = prompts[1]
-        local target = prompt.Parent or chest
-        pcall(function()
-            local knit = GetKnit()
-            local drag = knit and knit.GetController("DragController")
-            if drag then
-                drag.Target = target
-                if drag.TargetChanged then
-                    drag.TargetChanged:Fire(target)
-                end
-            end
-            if KnitServices.InteractionService and KnitServices.InteractionService.Interact then
-                KnitServices.InteractionService:Interact(target)
-                if target ~= chest then
-                    KnitServices.InteractionService:Interact(chest)
-                end
-            end
-        end)
-
-        local holdSec = math.max(0.15, (tonumber(prompt.HoldDuration) or 0) + 0.15)
-        local oldLOS, oldExcl = prompt.RequiresLineOfSight, prompt.Exclusivity
-        pcall(function()
-            prompt.RequiresLineOfSight = false
-            prompt.Exclusivity = Enum.ProximityPromptExclusivity.AlwaysShow
-        end)
-        camBackup = Fn.aimCameraAtWorld(chestPos) or camBackup
-        task.wait()
-
-        for _, p in ipairs(prompts) do
-            pcall(function() p:InputHoldBegin() end)
-        end
-        pcall(function()
-            VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.E, false, game)
-        end)
-
-        local holdDeadline = os.clock() + holdSec
-        while os.clock() < holdDeadline and IsSessionActive() and State.activeMode == "Prospector" do
-            if Fn.playerGuiSaysChestLocked(ignoreToasts) or Fn.isChestLocked(chest) then
-                lockedHit = true
-                break
-            end
-            if #Fn.getChestPrompts(chest) == 0 then
-                opened = true
-                break
-            end
-            camBackup = Fn.aimCameraAtWorld(chestPos) or camBackup
-            task.wait(0.05)
-        end
-
-        for _, p in ipairs(prompts) do
-            pcall(function() p:InputHoldEnd() end)
-        end
-        pcall(function()
-            VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.E, false, game)
-        end)
-        pcall(function()
-            if prompt and prompt.Parent then
-                prompt.RequiresLineOfSight = oldLOS
-                prompt.Exclusivity = oldExcl
-            end
-        end)
-
-        if lockedHit then
-            break
-        end
-        if not opened then
-            local waitEnd = os.clock() + 0.4
-            while os.clock() < waitEnd do
-                if #Fn.getChestPrompts(chest) == 0 then
-                    opened = true
-                    break
-                end
-                if Fn.playerGuiSaysChestLocked(ignoreToasts) or Fn.isChestLocked(chest) then
-                    lockedHit = true
-                    break
-                end
-                task.wait(0.04)
-            end
-        end
-        if opened or lockedHit then
-            break
-        end
-    end
-
-    Fn.restoreCameraAim(camBackup)
-    State.goldHoldPos = nil
-    State.goldHoldLookAt = nil
-
-    if lockedHit then
-        State.skippedChests[chest] = tick() + 180
-        State.chestFailCounts[chest] = nil
-        LogEvent("PROSPECTOR", "Chest locked -> skipping: " .. tostring(chest.Name))
-    elseif opened then
-        State.chestFailCounts[chest] = nil
-        State.skippedChests[chest] = tick() + 30
-        State.lastStatus = "Opened " .. tostring(chest.Name) .. " - checking drops..."
-        RequestStreamAround(chestPos)
-        local dropWaitEnd = os.clock() + 3.5
-        while os.clock() < dropWaitEnd and IsSessionActive() and State.activeMode == "Prospector" do
-            if Fn.hasVoidOrPhoenixPickaxe() then
-                break
-            end
-            local dropPick = Fn.findDroppedTargetPickaxe(chestPos, 120)
-            if dropPick then
-                Fn.pickupTargetPickaxe(dropPick)
-                break
-            end
-            task.wait(0.15)
-        end
-    else
-        local fails = (State.chestFailCounts[chest] or 0) + 1
-        State.chestFailCounts[chest] = fails
-        local maxFails = hadPreexistingToast and 1 or 2
-        if fails >= maxFails then
-            State.skippedChests[chest] = tick() + 180
-            State.chestFailCounts[chest] = nil
-        else
-            State.skippedChests[chest] = tick() + 6
-        end
-    end
-
-    if savedGlidePos then
-        State.routeGlidePos = savedGlidePos
-    end
-    State.shredPauseGlide = false
-    return opened
 end
 
 function Fn.wellKey(pos)
