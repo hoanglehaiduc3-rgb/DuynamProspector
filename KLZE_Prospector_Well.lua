@@ -126,6 +126,7 @@ local State = {
     prospectorAutoReturnLobby = false,
     prospectorJoinMines = true,
     prospectorSeekPickaxe = false,
+    prospectorCratePickPref = "Void > Phoenix",
     prospectorSaveAtWell = false,
     prospectorSeekDone = false,
     prospectorWellDone = false,
@@ -5369,12 +5370,204 @@ function Fn.findBestPickaxe()
     return bestTool
 end
 
+function Fn.matchesCratePickPref(instOrKey, pref)
+    if not instOrKey then
+        return false, 0
+    end
+    local blob
+    if typeof(instOrKey) == "Instance" then
+        if not IsPickaxeTool(instOrKey) then
+            return false, 0
+        end
+        blob = string.lower(
+            tostring(instOrKey.Name or "")
+                .. " "
+                .. tostring(instOrKey:GetAttribute("DisplayName") or "")
+                .. " "
+                .. tostring(instOrKey:GetAttribute("ItemDatabaseId") or "")
+        )
+    else
+        blob = string.lower(tostring(instOrKey))
+        if not blob:find("pickaxe", 1, true) then
+            return false, 0
+        end
+    end
+    local isKings = blob:find("kings", 1, true) ~= nil or blob:find("king", 1, true) ~= nil
+    local isPhoenix = blob:find("phoenix", 1, true) ~= nil
+    local isVoid = blob:find("void", 1, true) ~= nil
+    pref = tostring(pref or State.prospectorCratePickPref or "Void > Phoenix")
+    if pref == "Void Only" then
+        return isVoid, isVoid and 100 or 0
+    elseif pref == "Phoenix Only" then
+        return isPhoenix, isPhoenix and 100 or 0
+    elseif pref == "Phoenix > Void" then
+        if isPhoenix then return true, 100 end
+        if isVoid then return true, 90 end
+        return false, 0
+    elseif pref == "Kings > Phoenix > Void" then
+        if isKings then return true, 110 end
+        if isPhoenix then return true, 100 end
+        if isVoid then return true, 90 end
+        return false, 0
+    else -- "Void > Phoenix"
+        if isVoid then return true, 100 end
+        if isPhoenix then return true, 90 end
+        return false, 0
+    end
+end
+
 function Fn.hasVoidOrPhoenixPickaxe()
-    local best = Fn.findBestPickaxe()
-    if best and Fn.getPickaxeTierRank(best) >= 80 then
-        return best
+    local bestTool, bestScore = nil, 0
+    local containers = {}
+    local character = GetCharacter()
+    local backpack = LocalPlayer and LocalPlayer:FindFirstChildOfClass("Backpack")
+    if character then table.insert(containers, character) end
+    if backpack then table.insert(containers, backpack) end
+    for _, container in ipairs(containers) do
+        for _, tool in ipairs(container:GetChildren()) do
+            if tool:IsA("Tool") and IsPickaxeTool(tool) then
+                local ok, score = Fn.matchesCratePickPref(tool, State.prospectorCratePickPref)
+                if ok and score > bestScore then
+                    bestScore = score
+                    bestTool = tool
+                end
+            end
+        end
+    end
+    return bestTool
+end
+
+function Fn.findYourCrateModel()
+    local yc = Workspace:FindFirstChild("YourCrate")
+    if yc then
+        return yc
+    end
+    for _, tagged in ipairs(CollectionService:GetTagged("SupplyCrate")) do
+        if tagged and tagged.Parent and tagged:GetAttribute("Owner") == (LocalPlayer and LocalPlayer.UserId) and tagged:GetAttribute("DeathChest") ~= true then
+            return tagged
+        end
     end
     return nil
+end
+
+function Fn.withdrawPickaxeFromYourCrate()
+    local already = Fn.hasVoidOrPhoenixPickaxe()
+    if already then
+        return true, already.Name
+    end
+
+    local knit = GetKnit()
+    if not KnitServices.PlayerService and knit then
+        pcall(function()
+            KnitServices.PlayerService = knit.GetService("PlayerService")
+        end)
+    end
+    local ps = KnitServices.PlayerService
+    if not ps or type(ps.GetCrateItems) ~= "function" or type(ps.SetLoadout) ~= "function" then
+        return false, "PlayerService unavailable"
+    end
+
+    local savedGlidePos = State.routeGlidePos
+    State.shredPauseGlide = true
+
+    -- Move near YourCrate (or Start_Position) so server proximity checks pass cleanly.
+    local crate = Fn.findYourCrateModel()
+    local cratePos = crate and GetInstancePosition(crate) or Workspace:GetAttribute("Start_Position")
+    if typeof(cratePos) == "Vector3" then
+        local standPos = cratePos + Vector3.new(0, 3, 0)
+        State.goldHoldPos = standPos
+        State.goldHoldLookAt = cratePos
+        local rootPart = GetRootPart()
+        if rootPart and (rootPart.Position - cratePos).Magnitude > 14 then
+            SetCharacterNoClip(true)
+            SetPlatformStand(true)
+            TeleportTo(CFrame.new(standPos, cratePos))
+        end
+        RequestStreamAround(cratePos)
+        task.wait(0.25)
+        crate = Fn.findYourCrateModel() or crate
+        if crate then
+            local pp = crate:FindFirstChildWhichIsA("ProximityPrompt", true)
+            if pp then
+                TriggerProximityPrompt(pp)
+                task.wait(0.2)
+            end
+        end
+    end
+
+    State.lastStatus = "Opening Your Crate for Void/Phoenix pickaxe..."
+    local okGet, items = RunWithTimeout(function()
+        local s, r = ps:GetCrateItems():await()
+        return s and r or nil
+    end, 5)
+
+    local chosenKey, chosenScore = nil, 0
+    if okGet and type(items) == "table" then
+        for _, entry in ipairs(items) do
+            local name = typeof(entry) == "table" and (entry.Name or entry.Key) or entry
+            local key = typeof(entry) == "table" and (entry.Key or entry.Name) or entry
+            local count = typeof(entry) == "table" and (tonumber(entry.Count) or 1) or 1
+            if key and count > 0 then
+                local matched, score = Fn.matchesCratePickPref(name, State.prospectorCratePickPref)
+                if not matched then
+                    matched, score = Fn.matchesCratePickPref(key, State.prospectorCratePickPref)
+                end
+                if matched and score > chosenScore then
+                    chosenScore = score
+                    chosenKey = key
+                end
+            end
+        end
+    end
+
+    local withdrew = false
+    local reason = "not found in Your Crate"
+    if chosenKey then
+        State.lastStatus = "Withdrawing " .. tostring(chosenKey) .. " from Your Crate..."
+        local loadout = { [chosenKey] = 1 }
+        local okSet, setRes = RunWithTimeout(function()
+            local s, r = ps:SetLoadout(loadout):await()
+            return s and r
+        end, 5)
+        if okSet and setRes ~= false then
+            local deadline = os.clock() + 3
+            while os.clock() < deadline do
+                local got = Fn.hasVoidOrPhoenixPickaxe()
+                if got then
+                    withdrew = true
+                    reason = got.Name
+                    break
+                end
+                task.wait(0.1)
+            end
+            if not withdrew then
+                withdrew = true
+                reason = tostring(chosenKey)
+            end
+        else
+            reason = "SetLoadout failed"
+        end
+    end
+
+    pcall(function()
+        if knit then
+            local ui = knit.GetController("UIController")
+            local frame = ui and ui:GetFrame("Crate")
+            if frame and frame.Visible then
+                ui:ToggleFrame("Crate", false)
+            end
+        end
+    end)
+
+    State.goldHoldPos = nil
+    State.goldHoldLookAt = nil
+    if savedGlidePos then
+        State.routeGlidePos = savedGlidePos
+    end
+    State.shredPauseGlide = false
+    SetCharacterNoClip(false)
+    SetPlatformStand(false)
+    return withdrew, reason
 end
 
 function Fn.isVoidOrPhoenixPickaxeItem(item)
@@ -6117,9 +6310,79 @@ function Fn.findReturnLobbyTeleportButton()
     return nil
 end
 
+function Fn.trySaveGearViaService()
+    local knit = GetKnit()
+    local ps = KnitServices.PlayerService or (knit and pcall(function() return knit.GetService("PlayerService") end) and knit.GetService("PlayerService"))
+    if not ps or type(ps.GetSaveGearChoices) ~= "function" or type(ps.SaveGear) ~= "function" then
+        return false
+    end
+    local okC, choices = RunWithTimeout(function()
+        local s, r = ps:GetSaveGearChoices():await()
+        return s and r or nil
+    end, 4)
+    if not okC or type(choices) ~= "table" or type(choices.Items) ~= "table" or #choices.Items == 0 then
+        return false
+    end
+    local limit = tonumber(choices.Limit) or 9
+    local sorted = {}
+    for _, item in ipairs(choices.Items) do
+        if type(item) == "table" and item.Id and (tonumber(item.Count) or 0) > 0 then
+            local prio = Fn.getPickaxeTierRank(item) * 10
+            if IsPickaxeTool({ IsA = function() return true end, Name = tostring(item.Name or ""), GetAttribute = function() return nil end }) then
+                prio = prio + 5000
+            end
+            table.insert(sorted, { item = item, prio = prio })
+        end
+    end
+    table.sort(sorted, function(a, b) return a.prio > b.prio end)
+    local selection = {}
+    local remaining = limit
+    for _, entry in ipairs(sorted) do
+        if remaining <= 0 then break end
+        local take = math.min(tonumber(entry.item.Count) or 1, remaining)
+        if take > 0 then
+            selection[entry.item.Id] = take
+            remaining = remaining - take
+        end
+    end
+    if next(selection) == nil then
+        return false
+    end
+    local okS, resS = RunWithTimeout(function()
+        local s, r = ps:SaveGear(selection):await()
+        return s and r
+    end, 5)
+    if okS and resS ~= false then
+        pcall(function()
+            local ui = knit and knit.GetController("UIController")
+            local frame = ui and ui:GetFrame("SaveGear")
+            if frame and frame.Visible then
+                ui:ToggleFrame("SaveGear", false)
+            end
+        end)
+        return true
+    end
+    return false
+end
+
 function Fn.confirmReturnLobbyDialog(timeoutSec)
     local deadline = os.clock() + (tonumber(timeoutSec) or 6)
     while os.clock() < deadline do
+        local pg = LocalPlayer and LocalPlayer:FindFirstChildOfClass("PlayerGui")
+        local ui = pg and pg:FindFirstChild("UI")
+        local frames = ui and ui:FindFirstChild("Frames")
+        local saveFrame = frames and frames:FindFirstChild("SaveGear")
+        if saveFrame and saveFrame.Visible then
+            if Fn.trySaveGearViaService() then
+                return true
+            end
+            local confirmBtn = saveFrame:FindFirstChild("Footer") and saveFrame.Footer:FindFirstChild("Confirm")
+            if confirmBtn then
+                task.wait(0.2)
+                pcall(function() confirmBtn:Activate() end)
+                return true
+            end
+        end
         local btn = Fn.findReturnLobbyTeleportButton()
         if btn then
             task.wait(0.2)
@@ -6408,38 +6671,36 @@ local function RunProspectorStep()
     if not rootPart or State.prospectorWellBusy then
         return
     end
-    StartRouteGlide("Prospector", State.prospectorSeekPickaxe and not State.prospectorSeekDone and 1500 or 1200)
-
     if State.prospectorSeekPickaxe and not State.prospectorSeekDone then
         local targetPick = Fn.hasVoidOrPhoenixPickaxe()
         if targetPick then
             State.prospectorSeekDone = true
             State.prospectorLapCount = 0
-            State.goldHoldPos = nil
-            State.goldHoldLookAt = nil
-            State.routeGlidePaused = false
             LogEvent("PROSPECTOR", "Pickaxe ready: " .. tostring(targetPick.Name) .. " -> Starting Ore Farm")
             if Library then
-                Library:Notify("Got " .. tostring(targetPick.Name) .. " -> Mining!", 4)
+                Library:Notify("Pickaxe ready: " .. tostring(targetPick.Name) .. " -> Mining!", 4)
             end
         else
-            local dropPick = Fn.findDroppedTargetPickaxe(nil, 2000)
-            if dropPick then
-                Fn.pickupTargetPickaxe(dropPick)
-                return
+            local ok, info = Fn.withdrawPickaxeFromYourCrate()
+            State.prospectorSeekDone = true
+            State.prospectorLapCount = 0
+            if ok then
+                LogEvent("PROSPECTOR", "Withdrew from Your Crate: " .. tostring(info))
+                if Library then
+                    Library:Notify("Took " .. tostring(info) .. " from Crate -> Mining!", 4)
+                end
+            else
+                LogEvent("PROSPECTOR", "Crate withdraw skipped: " .. tostring(info))
+                if Library then
+                    Library:Notify("Crate: " .. tostring(info) .. " (mining with current pick)", 4)
+                end
             end
-            local seekChest = Fn.findSeekChest()
-            if seekChest then
-                Fn.openSeekChest(seekChest)
-                return
-            end
-            State.goldHoldPos = nil
-            State.goldHoldLookAt = nil
-            State.routeGlidePaused = false
-            State.lastStatus = "Seeking Void/Phoenix Pickaxe (Chests)..."
+            task.wait(0.2)
             return
         end
     end
+
+    StartRouteGlide("Prospector", 1200)
 
     local maxLaps = tonumber(State.prospectorLaps) or 0
     if State.prospectorFlyHunt and maxLaps > 0 and (State.prospectorLapCount or 0) >= maxLaps then
@@ -8148,8 +8409,8 @@ function Fn.initProspectorTab(tab)
     -- @ui:Pickaxe & Well
     local wellGroup = tab:AddLeftGroupbox("Pickaxe & Well", "pickaxe")
     wellGroup:AddToggle("ProspectorWellRun", {
-        Text = "Auto Pick > Mine > Well",
-        Tooltip = "Open chests for Void/Phoenix pickaxe -> mine -> save at well",
+        Text = "Auto Crate > Mine > Well",
+        Tooltip = "Take Void/Phoenix pickaxe from Your Crate -> mine -> save at well",
         Default = false,
         Callback = function(isEnabled)
             if State._syncingProspectorWellRun then
@@ -8183,14 +8444,23 @@ function Fn.initProspectorTab(tab)
         end,
     })
     Fn.addToggle(wellGroup, "ProspectorSeekPickaxe", {
-        Text = "Void/Phoenix Pick First",
-        Tooltip = "Open chests at match start to get Void/Phoenix/Kings pickaxe before mining",
+        Text = "Take Pickaxe from Crate",
+        Tooltip = "Withdraw 1 Void/Phoenix pickaxe from Your Crate at spawn before mining",
         Default = false,
         Key = "prospectorSeekPickaxe",
         OnChange = function(isEnabled)
             if isEnabled then
                 State.prospectorSeekDone = false
             end
+        end,
+    })
+    wellGroup:AddDropdown("ProspectorCratePickPref", {
+        Text = "Crate Pickaxe",
+        Values = { "Void > Phoenix", "Phoenix > Void", "Void Only", "Phoenix Only", "Kings > Phoenix > Void" },
+        Default = 1,
+        Multi = false,
+        Callback = function(choice)
+            State.prospectorCratePickPref = tostring(choice or "Void > Phoenix")
         end,
     })
     Fn.addToggle(wellGroup, "ProspectorSaveAtWell", {
